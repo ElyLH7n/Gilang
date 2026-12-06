@@ -1,0 +1,343 @@
+name: Build Yamada OBright Module
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+
+      - name: Tulis source dan file modul
+        run: |
+          set -e
+          mkdir -p src mod/META-INF/com/google/android mod/system/vendor/bin/hw mod/system/vendor/etc/init
+          cat > src/Main.c <<'EOF_MAINC'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <stdint.h>
+          #include <unistd.h>
+          #include <fcntl.h>
+          #include <math.h>
+          #include <stdbool.h>
+          #include <time.h>
+          #include <sys/system_properties.h>
+          #include <android/log.h>
+
+          #define PROP_NAME "debug.tracing.screen_brightness"
+          #define STATE_PROP "debug.tracing.screen_state"
+          #define BACKLIGHT_PATH "/sys/class/leds/lcd-backlight/brightness"
+          #define MAX_BRIGHT_PATH "/sys/class/leds/lcd-backlight/max_hw_brightness"
+          #define MIN_BRIGHT_PATH "/sys/class/leds/lcd-backlight/min_brightness"
+          #define LOG_TAG "YamadaOBright"
+
+          // --- Input Bounds ---
+          // These will now be read dynamically from system properties.
+
+
+          // --- File Reading Helpers ---
+          int read_int_from_file(const char* path, int default_val) {
+              FILE* f = fopen(path, "r");
+              if (!f) return default_val;
+              int val = default_val;
+              if (fscanf(f, "%d", &val) != 1) {
+                  val = default_val;
+              }
+              fclose(f);
+              return val;
+          }
+
+          // [COS17] fd dibuka ulang kalau awalnya gagal (node sysfs belum di-chown saat service start dini)
+          static int g_backlight_fd = -1;
+
+          void write_backlight_fd(int unused_fd, int brightness_val) {
+              (void)unused_fd;
+              if (g_backlight_fd < 0) {
+                  g_backlight_fd = open(BACKLIGHT_PATH, O_WRONLY);
+                  if (g_backlight_fd < 0) return;
+                  __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "Backlight node opened (late)");
+              }
+              char buf[32];
+              int len = snprintf(buf, sizeof(buf), "%d\n", brightness_val);
+              if (pwrite(g_backlight_fd, buf, len, 0) < 0) {
+                  close(g_backlight_fd);   // coba buka ulang di tulisan berikutnya
+                  g_backlight_fd = -1;
+              }
+          }
+
+          // --- Property Reading Helpers ---
+          float get_float_prop(const char* prop_name, float default_val) {
+              char value[PROP_VALUE_MAX];
+              if (__system_property_get(prop_name, value) > 0) {
+                  float v = (float)atof(value);
+                  // [COS17] framework bisa publish NaN / -1 / 0 saat layar mati -> abaikan, pakai nilai terakhir
+                  if (!isfinite(v) || v <= 0.0f) return default_val;
+                  return v;
+              }
+              return default_val;
+          }
+
+          int get_screen_state() {
+              char value[PROP_VALUE_MAX];
+              if (__system_property_get(STATE_PROP, value) > 0) {
+                  return atoi(value);
+              }
+              return 2; // Default to ON (2)
+          }
+
+          // --- Math Translation ---
+          int calculate_brightness(float prop_val, int hw_min, int hw_max, int input_min, int input_max) {
+              float f_input_min = (float)input_min;
+              float f_input_max = (float)input_max;
+
+              // Constrain prop_val to bounds
+              if (prop_val < f_input_min) prop_val = f_input_min;
+              if (prop_val > f_input_max) prop_val = f_input_max;
+
+              // Normalize input to a 0.0 - 1.0 range based on the dynamic bounds
+              float normalized_input = (prop_val - f_input_min) / (f_input_max - f_input_min);
+
+              // Apply standard human eye brightness perception curve (gamma 2.2)
+              // The previous cbrtf (cube root) was making it drastically too bright at low levels!
+              float curved = powf(normalized_input, 2.2f);
+
+              // Map the curved percentage to the physical hardware bounds
+              int result = hw_min + (int)roundf(curved * (float)(hw_max - hw_min));
+
+              return result;
+          }
+
+          // --- Main Daemon ---
+          int main() {
+              __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "Starting Yamada OPlus Display Adaptor (Anti-Cache Edition)...");
+
+              int hw_max = read_int_from_file(MAX_BRIGHT_PATH, 4095);
+              int hw_min = read_int_from_file(MIN_BRIGHT_PATH, 1);    
+              int input_max = (int)get_float_prop("sys.oplus.multibrightness", 8191.0f);
+              int input_min = (int)get_float_prop("sys.oplus.multibrightness.min", 222.0f);
+
+              // [BUG FIX]: As requested, use exactly 100 + min_brightness for the physical floor.
+              // This gives a controlled, very dim low end without blacking out.
+              int safe_hw_min = 100 + hw_min;
+              if (hw_min < safe_hw_min) {
+                  hw_min = safe_hw_min;
+              }
+
+              int backlight_fd = -1;
+              g_backlight_fd = open(BACKLIGHT_PATH, O_WRONLY);
+              if (g_backlight_fd < 0) {
+                  __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "Failed to open backlight path, will retry on write");
+              }
+
+              uint32_t global_serial = 0;
+              struct timespec no_wait = {0, 0};
+              __system_property_wait(NULL, 0, &global_serial, &no_wait); 
+
+              float current_prop_val = get_float_prop(PROP_NAME, 0.0f);
+              int prev_state = get_screen_state();
+
+              // Calculate initial brightness using the dynamic bounds
+              int raw_initial = (current_prop_val == 0.0f) ? -1 : calculate_brightness(current_prop_val, hw_min, hw_max, input_min, input_max);
+              int prev_bright = (raw_initial == -1) ? hw_min : raw_initial;
+
+              // Safety net: ensure even initialization respects the dynamic floor
+              if (prev_bright < hw_min) prev_bright = hw_min; 
+
+              int last_written_val = -1;
+              int wake_ticks = 0;
+
+              if (prev_state == 1 || prev_state == 0) {
+                  last_written_val = 0;
+                  write_backlight_fd(backlight_fd, 0);
+              } else {
+                  last_written_val = prev_bright;
+                  write_backlight_fd(backlight_fd, prev_bright);
+              }
+
+              __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "Entering Smart Timeout Event Loop.");
+
+              for (;;) {
+                  uint32_t old_serial = global_serial;
+
+                  // 1. Smart Waiting
+                  if (wake_ticks > 0) {
+                      struct timespec timeout = {0, 50000000}; // 50ms
+                      __system_property_wait(NULL, old_serial, &global_serial, &timeout);
+                  } else {
+                      __system_property_wait(NULL, old_serial, &global_serial, NULL);
+                  }
+
+                  bool props_changed = (global_serial != old_serial);
+
+                  float new_prop_val = current_prop_val;
+                  int cur_state = prev_state;
+                  int cur_bright = prev_bright;
+
+                  if (props_changed) {
+                      // 2. Read Fresh Data
+                      new_prop_val = get_float_prop(PROP_NAME, current_prop_val);
+                      cur_state = get_screen_state();
+
+                      // Calculate new brightness using the dynamic bounds
+                      int raw_bright = (new_prop_val == 0.0f) ? -1 : calculate_brightness(new_prop_val, hw_min, hw_max, input_min, input_max);
+                      cur_bright = (raw_bright == -1) ? prev_bright : raw_bright;
+
+                      // [BUG FIX]: Absolute safety check. Nothing evaluates below hw_min when ON.
+                      if (cur_bright < hw_min) cur_bright = hw_min; 
+                  }
+
+                  // 3. State Change Detection
+                  if (cur_state != prev_state) {
+                      if (cur_state == 2 || cur_state == 3 || cur_state == 4) {
+                          wake_ticks = 15; 
+                      } else {
+                          wake_ticks = 0;  
+                      }
+                  }
+
+                  // 4. Calculate Final Value
+                  int val_to_write = 0;
+                  if (cur_state == 1 || cur_state == 0) {
+                      val_to_write = 0;
+                  } else if (cur_state == 3 || cur_state == 4) {
+                      val_to_write = (cur_bright < 400) ? 400 : cur_bright; // Force AOD visibility
+                  } else {
+                      val_to_write = cur_bright;
+                  }
+
+                  // 5. Execution Logic
+                  if (val_to_write != last_written_val) {
+                      write_backlight_fd(backlight_fd, val_to_write);
+                      last_written_val = val_to_write;
+
+                  } else if (wake_ticks > 0 && (cur_state == 2 || cur_state == 3 || cur_state == 4) && !props_changed) {
+                      // The Anti-Cache Wobble
+                      wake_ticks--;
+                      int wobble = (val_to_write > hw_min) ? val_to_write - 1 : val_to_write + 1;
+
+                      write_backlight_fd(backlight_fd, wobble);
+                      write_backlight_fd(backlight_fd, val_to_write);
+                  }
+
+                  prev_bright = cur_bright;
+                  prev_state = cur_state;
+                  current_prop_val = new_prop_val;
+              }
+
+              if (g_backlight_fd >= 0) close(g_backlight_fd);
+              return 0;
+          }
+          EOF_MAINC
+          cat > mod/module.prop <<'EOF_A'
+          id=yamada_obright_cos17
+          name=Yamada OBright (COS17)
+          version=v1.0
+          versionCode=1
+          author=Yamada (modul wrapper: user)
+          description=Daemon brightness Yamada OBright untuk port ColorOS 17 di HP MediaTek. Perlu patch oplus-services.jar agar property brightness terisi.
+          EOF_A
+          cat > mod/customize.sh <<'EOF_B'
+          #!/system/bin/sh
+          ui_print "- Yamada OBright (COS17)"
+          [ "$ARCH" != "arm64" ] && abort "! Hanya untuk arm64 (kamu: $ARCH)"
+
+          # Dua penulis ke node backlight bentrok: matikan modul Xia kalau ada
+          if [ -d /data/adb/modules/oplus_brightness_adaptor ]; then
+            ui_print "! Modul Xia terdeteksi, dinonaktifkan"
+            touch /data/adb/modules/oplus_brightness_adaptor/disable
+          fi
+          if ls /vendor/bin/hw/*obright* /vendor/bin/hw/*display.adaptor* >/dev/null 2>&1; then
+            ui_print "! Ada daemon brightness lain di vendor. Hapus dari ROM supaya tidak bentrok."
+          fi
+
+          set_perm_recursive $MODPATH/system/vendor 0 2000 0755 0644 u:object_r:vendor_file:s0
+          set_perm $MODPATH/system/vendor/bin/hw/yamada.obright-V1@3.0-service 0 2000 0755 u:object_r:mtk_hal_light_exec:s0
+          set_perm $MODPATH/system/vendor/etc/init/init.yamada.obright.rc 0 0 0644 u:object_r:vendor_file:s0
+          set_perm $MODPATH/service.sh 0 0 0755
+          ui_print "- Selesai. Reboot lalu cek: getprop init.svc.yamada_obright"
+          EOF_B
+          cat > mod/service.sh <<'EOF_C'
+          #!/system/bin/sh
+          LOG=/data/local/tmp/yamada.log
+          until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
+          sleep 10
+          {
+            echo "== $(date)"
+            echo "svc=$(getprop init.svc.yamada_obright)"
+            echo "prop brightness=$(getprop debug.tracing.screen_brightness)"
+            echo "prop state=$(getprop debug.tracing.screen_state)"
+            echo "node=$(cat /sys/class/leds/lcd-backlight/brightness 2>&1)"
+          } >> $LOG
+          exit 0
+          EOF_C
+          cat > mod/uninstall.sh <<'EOF_D'
+          #!/system/bin/sh
+          stop yamada_obright 2>/dev/null
+          rm -f /data/local/tmp/yamada.log
+          EOF_D
+          cat > mod/system/vendor/etc/init/init.yamada.obright.rc <<'EOF_E'
+          service yamada_obright /vendor/bin/hw/yamada.obright-V1@3.0-service
+              class hal
+              user system
+              group system graphics
+              capabilities SYS_NICE
+              writepid /dev/cpuset/system-background/tasks
+
+          on property:sys.boot_completed=1
+              chown system system /sys/class/leds/lcd-backlight/brightness
+              chmod 0600 /sys/class/leds/lcd-backlight/brightness
+              start yamada_obright
+          EOF_E
+          cat > mod/META-INF/com/google/android/update-binary <<'EOF_F'
+          #!/sbin/sh
+          OUTFD=$2
+          umask 022
+          ui_print() { echo -e "ui_print $1\nui_print" >> /proc/self/fd/$OUTFD; }
+          if [ -f /data/adb/magisk/util_functions.sh ]; then
+            . /data/adb/magisk/util_functions.sh
+            install_module
+          else
+            ui_print "! Magisk tidak ditemukan"
+            exit 1
+          fi
+          exit 0
+          EOF_F
+          echo '#MAGISK' > mod/META-INF/com/google/android/updater-script
+
+
+      - name: Compile binary (arm64)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -e
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          OUT="mod/system/vendor/bin/hw/yamada.obright-V1@3.0-service"
+          "$NDK_BIN/aarch64-linux-android30-clang" -O2 -Wall -o "$OUT" src/Main.c -llog -lm
+          "$NDK_BIN/llvm-strip" "$OUT"
+          file "$OUT" || true
+          ls -l "$OUT"
+
+
+      - name: Bungkus jadi modul Magisk
+        run: |
+          set -e
+          chmod 755 mod/service.sh mod/uninstall.sh mod/customize.sh mod/META-INF/com/google/android/update-binary
+          cd mod
+          zip -r ../Yamada-OBright-COS17-Module.zip . -x '.*'
+          cd ..
+          unzip -l Yamada-OBright-COS17-Module.zip
+
+
+      - name: Upload hasil
+        uses: actions/upload-artifact@v4
+        with:
+          name: Yamada-OBright-COS17-Module
+          path: Yamada-OBright-COS17-Module.zip
+          
